@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import http.client
+import io
+import ssl
 import unittest
+from unittest import mock
 
 from optim_jev.tools.jev_compacter import stats
 from optim_jev.tools.jev_compacter.config import CompactionConfig
+from optim_jev.tools.jev_compacter.jev import JevClient
 from optim_jev.tools.jev_compacter.policy import plan_compaction, trigger_level
 from optim_jev.tools.jev_compacter.tool import _usage
-from optim_jev.tools.jev_compacter.types import CompactionMemory, ContextUsage, Message, ToolResult, ToolUse
+from optim_jev.tools.jev_compacter.types import CompactionMemory, ContextUsage, JevCompactionError, Message, ToolResult, ToolUse
 
 CONFIG = CompactionConfig(preserve_recent_messages=0)
 WINDOW = 200_000
@@ -96,3 +101,40 @@ class Stats(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FailingResponse(io.BytesIO):
+    """A response whose body fails to arrive, as a broken connection does."""
+
+    status = 200
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    def read(self, *_):
+        raise self.error
+
+
+class JevTransportErrors(unittest.TestCase):
+    """A connection that fails after it opens is a failed request, not a crash."""
+
+    def ask_failing_with(self, error: Exception) -> tuple[JevClient, JevCompactionError]:
+        client = JevClient(api_key="replace-me")
+        with mock.patch("urllib.request.urlopen", return_value=FailingResponse(error)):
+            with self.assertRaises(JevCompactionError) as caught:
+                client.ask({}, {})
+        return client, caught.exception
+
+    def test_tls_error_while_reading_is_a_counted_failure(self):
+        client, error = self.ask_failing_with(ssl.SSLError("[SSL: SSLV3_ALERT_BAD_RECORD_MAC] bad record mac"))
+        self.assertIn("Jev request failed", str(error))
+        self.assertEqual(client.usage()["failed"], 1)
+
+    def test_truncated_response_is_a_failure(self):
+        _, error = self.ask_failing_with(http.client.IncompleteRead(b"{", 10))
+        self.assertIn("Jev request failed", str(error))
+
+    def test_connection_reset_while_reading_is_a_failure(self):
+        _, error = self.ask_failing_with(ConnectionResetError(54, "Connection reset by peer"))
+        self.assertIn("Jev request failed", str(error))

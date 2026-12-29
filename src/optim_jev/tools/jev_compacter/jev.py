@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -113,5 +114,6 @@ class JevClient:
                 return parse_response(response.status, True, response.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             return parse_response(err.code, False, err.read().decode("utf-8", "replace"))
-        except (urllib.error.URLError, TimeoutError) as err:
+        # OSError covers URLError, timeouts, and TLS or socket failures while the body is read.
+        except (OSError, http.client.HTTPException) as err:
             raise JevCompactionError(f"Jev request failed: {err}") from err
